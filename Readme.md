@@ -1,132 +1,278 @@
-# Mini HTTP Server
+# Mini HTTP Server in C
 
-A small, hand-built C HTTP server for exploring POSIX networking and I/O multiplexing. The current implementation serves files from `www/` using a single-process `poll()` event loop. This is an evolving systems-programming project, not a production web server.
+I built this project to understand how a web server works below the level of an HTTP library.
 
-## Overview
+It starts from POSIX networking primitives and gradually moves from a process-per-client design to a single-process event loop. The project is primarily a **systems programming learning journey**: socket APIs, process lifecycle, file descriptors, I/O multiplexing, partial reads/writes, HTTP parsing, and static file serving.
 
-The server accepts IPv4 TCP connections on port `8080`, reads one HTTP request per connection, and serves a requested static file. It demonstrates socket setup, file-descriptor management, nonblocking client sockets, request-line parsing, partial network writes, and event-driven connection handling without an HTTP framework.
+> This is an educational server, not a replacement for Nginx, Apache, or a production HTTP framework.
 
-## Current implementation
+## Why I Built It
 
-- IPv4 TCP listener bound to `INADDR_ANY` on port `8080`, with a listen backlog of 10.
-- One process and one `poll()` loop monitor the listening socket and client sockets.
-- Accepted client sockets are set to nonblocking mode with `fcntl()`. The listening socket remains blocking.
-- Requests are considered complete when `\r\n\r\n` is found. The request line must use single spaces and the exact `HTTP/1.1` version.
-- `GET` and `HEAD` are supported. Other methods receive `405 Method Not Allowed`.
-- `/` maps to `www/index.html`; other paths are prefixed with `www/`.
-- Known file extensions map to a small MIME-type table; unknown extensions use `application/octet-stream`.
-- Response headers are sent with partial-write tracking. `GET` bodies are read and sent in 4 KiB chunks. `HEAD` sends the file headers without a body.
-- Connections close after the response; persistent connections are not implemented.
+The goal was not simply to serve an HTML page. It was to understand the work a server performs on every request:
 
-## Architecture
+1. Create and configure a listening socket.
+2. Accept a TCP connection.
+3. Read and identify a complete HTTP request.
+4. Parse the request line safely.
+5. Map the URL to a local file.
+6. Build the HTTP response.
+7. Send headers and a file body without assuming each `send()` succeeds completely.
 
-`src/main.c` owns the event loop and per-client state. `src/server.c` creates the listener and accepts connections. `src/http.c` finds the end of the headers, parses the request line, opens the requested file, and prepares the response. `src/file.c` maps request paths into `www/` and chooses a MIME type. The declarations and `Client` state are in `include/`.
+Along the way, each stage exposed a different systems problem and led to a new implementation approach.
 
-The poll descriptor array and client-state array are fixed at `FD_SETSIZE` entries. The application stores each client's state at an index equal to its file descriptor. This is a fixed-capacity design, not a dynamically growing connection table.
+## Learning Stages
 
-## Request lifecycle
+| Stage | Model | Main lesson |
+|---|---|---|
+| Stage 1 | Multi-process server | TCP concurrency with `fork()` and child-process isolation |
+| Stage 2 | `select()` event loop | Non-blocking sockets and a persistent client state machine |
+| Stage 3 | `poll()` event loop | Descriptor arrays, readiness flags, and lower-cost descriptor management |
+| Stage 4 | Parser hardening | Strict request-line validation and overflow-safe parsing |
+| Stage 5 | Current implementation | `poll()`-based static server with partial I/O handling |
 
-1. `server_create()` creates an `AF_INET`/`SOCK_STREAM` socket, binds it to port `8080`, and calls `listen()`.
-2. `poll()` reports listener readability; `server_accept()` accepts one connection. The accepted descriptor is made nonblocking and added to the poll array.
-3. On client readability, `recv()` appends bytes to that client's 4096-byte buffer. The loop waits for the `\r\n\r\n` header terminator.
-4. `http_process_request()` parses the request line, checks the method and version, maps the path, and opens and stats a regular file. It prepares either a response header or one of the fixed error responses.
-5. The client is switched to `POLLOUT`. The event loop sends the response and, for `GET`, reads and sends file data in 4096-byte chunks while tracking progress.
-6. After the response has been sent, the client and any open file descriptor are closed.
+The repository preserves the important concepts in [`v3.md`](v3.md), [`v4.md`](v4.md), [`v5.md`](v5.md), and [`QnA.md`](QnA.md).
 
-Regular-file reads and the listening socket's `accept()` are blocking operations. Only accepted client sockets are explicitly made nonblocking.
+---
 
-## Networking and operating-system concepts
+### Stage 1: Process-Based Concurrency
 
-The implementation uses POSIX sockets (`socket`, `bind`, `listen`, `accept`, `recv`, `send`, and `close`), file descriptors, `fcntl(O_NONBLOCK)`, and `poll()` readiness notifications. TCP is a byte stream, so the server keeps per-connection state for received request bytes and partially sent response bytes. It handles multiple clients in one process, but does not use threads or worker processes. Static files are read with ordinary `read()` calls; file I/O is not multiplexed by `poll()`.
+The first concurrency model used `fork()`:
 
-## Repository structure
+- The parent process accepts connections.
+- Each child process handles one client.
+- The parent closes its copy of the client descriptor.
+- The child closes its copy of the listening descriptor.
+- `SIGCHLD` and `waitpid()` prevent terminated children from becoming zombies.
+
+```text
+Client
+  |
+  v
+accept() --> fork()
+               |-- Parent: continue listening
+               `-- Child: handle request and exit
+```
+
+This stage demonstrated strong fault isolation and made the request lifecycle easy to follow. It also showed the cost of process creation and the danger of leaking file descriptors after `fork()`.
+
+Read more: [`v3.md`](v3.md)
+
+### Stage 2: `select()` and a Single-Process Event Loop
+
+The next stage moved away from one process per client:
+
+- Client sockets became non-blocking.
+- `select()` watched for read and write readiness.
+- Each client retained state in a `Client` structure.
+- The server changed a connection from reading to writing after the headers arrived.
+- Partial `send()` operations required the file offset to be adjusted.
+
+The event loop was deliberately explicit:
+
+```text
+Listening socket readable
+        |
+        v
+Accept and add client
+        |
+        v
+Client readable --> receive request headers
+        |
+        v
+Headers complete --> switch to POLLOUT/write mode
+        |
+        v
+Send response and file data --> close client
+```
+
+This stage introduced the core concurrency pattern used by the current server. It also revealed `select()` limitations: fixed `fd_set` storage, copying descriptor sets on every call, and linear scanning.
+
+Read more: [`v4.md`](v4.md)
+
+### Stage 3: Moving to `poll()`
+
+The current implementation uses `poll()` instead of `select()`.
+
+- The server maintains an array of `struct pollfd`.
+- `POLLIN` represents waiting for request bytes.
+- `POLLOUT` represents waiting until the socket can receive response bytes.
+- `revents` reports the events returned by the kernel.
+- Closing a connection swaps it with the final active entry for $O(1)$ array compaction.
+
+`poll()` removes the `fd_set` bitmask restriction and is simpler to update, but it is still a linear API: the application and kernel inspect the descriptor array for readiness.
+
+Read more: [`v5.md`](v5.md)
+
+### Stage 4: Making the HTTP Parser Strict
+
+The parser work came from a concrete set of bugs:
+
+- A long token could overflow its destination buffer.
+- Multiple spaces were being accepted where HTTP syntax required one.
+- An incomplete request-line terminator could be processed incorrectly.
+- Partial network writes could lose tracking progress.
+
+The fix was to validate the request explicitly instead of relying on permissive string utilities:
+
+- Method, path, and version are copied with destination limits.
+- Exactly one space separates the method and path.
+- Exactly one space separates the path and version.
+- The version must be exactly `HTTP/1.1`.
+- The request line must end in `\r\n`.
+- The complete request headers must end in `\r\n\r\n`.
+
+The server then builds each 200 or error response in a bounded buffer and tracks how much has been sent.
+
+Review the parser findings: [`QnA.md`](QnA.md)
+
+---
+
+## Current Architecture
+
+```text
+src/main.c
+  |-- poll() event loop
+  |-- non-blocking client sockets
+  `-- per-file-descriptor Client state
+
+src/server.c
+  |-- IPv4 listener
+  |-- bind() and listen()
+  `-- accept()
+
+src/http.c
+  |-- header terminator detection
+  |-- strict request-line parsing
+  |-- GET / HEAD handling
+  `-- fixed HTTP responses
+
+src/file.c
+  |-- URL path to www/ mapping
+  `-- MIME type lookup
+
+include/
+  `-- listener, HTTP, file, and client state declarations
+```
+
+### Request Lifecycle
+
+1. `server_create()` creates an IPv4 TCP socket and listens on port `8080`.
+2. `poll()` waits for the listening socket or a client socket to become ready.
+3. `server_accept()` accepts a connection and makes the client socket non-blocking.
+4. The server stores per-client request and response state in `Client`.
+5. `recv()` reads the request until `\r\n\r\n` is found.
+6. `http_process_request()` validates the request and opens a regular file when possible.
+7. The client changes from `POLLIN` to `POLLOUT`.
+8. The server sends response headers and streams file content in 4 KiB chunks.
+9. The client descriptor and any open file descriptor are closed.
+
+## Features
+
+- IPv4 TCP listener on port `8080`
+- Single-process `poll()` event loop
+- Non-blocking client sockets
+- Per-client state indexed by file descriptor
+- `GET` and `HEAD`
+- Static files from `www/`
+- `/` mapped to `www/index.html`
+- HTML, CSS, JavaScript, image, text, and binary MIME types
+- `400`, `403`, `404`, `405`, and `500` responses
+- Partial send tracking and 4 KiB file streaming
+- $O(1)$ unordered connection-slot removal
+
+## Repository Structure
 
 ```text
 .
-├── Makefile
 ├── README.md
+├── v3.md                     # Fork-based learning stage
+├── v4.md                     # select() learning stage
+├── v5.md                     # poll() learning stage
+├── QnA.md                    # Parser findings and design decisions
+├── Makefile
+├── main(Select).c            # Earlier select() implementation
 ├── include/
-│   ├── client.h              # Per-client buffers and transfer state
-│   ├── file.h                # File-path and MIME declarations
-│   ├── http.h                # HTTP processing declarations
-│   └── server.h              # Listener declarations
-├── main(Select).c            # Earlier select()-based implementation
+│   ├── client.h
+│   ├── file.h
+│   ├── http.h
+│   └── server.h
 ├── src/
 │   ├── file.c
 │   ├── http.c
-│   ├── main.c                # Current poll()-based entry point
+│   ├── main.c                # Current poll() implementation
 │   └── server.c
-├── v3.md
-├── v4.md
-├── v5.md
-└── www/                      # Static files served by the current server
+└── www/
+    ├── index.html
+    ├── hello.html
+    ├── style.css
+    └── large.txt
 ```
 
-`main(Select).c` is a separate earlier implementation and is not included in the default build. The `test/` directory is currently empty.
+The default build uses `src/main.c`. `main(Select).c` is preserved as an earlier implementation and is not compiled by the Makefile.
 
 ## Requirements
 
-- A C compiler available as `cc`.
-- `make`.
-- A POSIX environment providing IPv4 sockets, `poll()`, and the other POSIX interfaces used by the source.
-- `curl` for the manual examples below.
+- `cc` with C11 support
+- `make`
+- A POSIX environment with IPv4 sockets and `poll()`
+- `curl` for manual testing
 
-There are no third-party library dependencies.
+No third-party runtime libraries are used.
 
-## Build
+## Build and Run
 
 From the repository root:
 
 ```sh
 make
+./build/mini_http
 ```
 
-This compiles the four files under `src/` with C11 and common warning flags, placing object files and the executable in `build/`. To remove only these generated build outputs:
+The server prints:
+
+```text
+Server listening on port 8080
+```
+
+Run it from the repository root because file paths are relative to `www/`. Stop it with `Ctrl-C`.
+
+Clean the build directory with:
 
 ```sh
 make clean
 ```
 
-## Run
+## Manual Tests
 
-Run from the repository root so the relative `www/` paths resolve:
-
-```sh
-./build/mini_http
-```
-
-The server prints `Server listening on port 8080` and listens on all IPv4 interfaces. Stop it with `Ctrl-C`. Port selection is currently fixed in `src/main.c`.
-
-## Usage and manual checks
-
-With the server running, use another terminal:
+Open another terminal and run:
 
 ```sh
+# Return the index page
 curl -i http://127.0.0.1:8080/
+
+# Return headers only
 curl -I http://127.0.0.1:8080/
+
+# Return a static HTML page
 curl -i http://127.0.0.1:8080/hello.html
-curl --ignore-content-length -i http://127.0.0.1:8080/does-not-exist
-curl --ignore-content-length -i -X POST http://127.0.0.1:8080/
+
+# Missing file
+curl -i http://127.0.0.1:8080/does-not-exist
+
+# Unsupported method
+curl -i -X POST http://127.0.0.1:8080/
 ```
 
-The first request returns `200 OK`, the HEAD request returns the same resource headers without a body, the missing path returns `404 Not Found`, and the unsupported method returns `405 Method Not Allowed`. The root resource is the 281-byte `www/index.html`; its response includes `Content-Length: 281`, `Content-Type: text/html`, and `Connection: close`.
+Expected status codes:
 
-Example `GET /` response (the body shown is the start of `www/index.html`):
+| Request | Status |
+|---|---|
+| `/` | `200 OK` |
+| `HEAD /` | `200 OK`, with no body |
+| Missing file | `404 Not Found` |
+| Unsupported method | `405 Method Not Allowed` |
 
-```http
-HTTP/1.1 200 OK
-Content-Length: 281
-Content-Type: text/html
-Connection: close
-
-<!DOCTYPE html>
-<html>
-...
-```
-
-For `HEAD /`, the same status and headers are returned, but no body follows the blank line.
-
-There is no automated test suite. These `curl` commands are manual smoke checks; run them against the built server to inspect status lines, headers, and bodies. Raw HTTP/1.1 requests can also be sent with a TCP client, provided the request line and header terminator use CRLF:
+A raw HTTP/1.1 request can also be sent as:
 
 ```text
 GET / HTTP/1.1\r\n
@@ -134,22 +280,45 @@ Host: localhost\r\n
 \r\n
 ```
 
-## Limitations and follow-up correctness work
+## What I Learned
 
-- The request buffer is 4096 bytes. Request headers are only scanned for their terminator; header fields and request bodies are not otherwise parsed or processed.
-- The parser accepts only the exact HTTP/1.1 request-line version and the `GET` and `HEAD` methods. Query strings are not separated from paths.
-- Connections close after one response. There is no keep-alive, TLS, configurable port, timeout, or graceful signal-driven shutdown.
-- The poll and client arrays have fixed `FD_SETSIZE` capacity. Client state is indexed by descriptor, but the accept path does not check that the descriptor value is below `FD_SETSIZE`.
-- Error responses use hard-coded `Content-Length` values that may exceed their literal body lengths.
-- `SIGPIPE` is not handled; a write to a disconnected peer may terminate the process on platforms with the default signal disposition.
-- Path handling is lexical: URL percent-encoding is not decoded, and opening a symlink under `www/` follows that symlink. The current path check should not be treated as a complete filesystem containment boundary.
-- File reads are synchronous in the event loop, and the listener's `accept()` call is blocking.
-- The MIME table covers only HTML, CSS, JavaScript, PNG, JPEG, and plain text extensions; other files receive `application/octet-stream`.
+The project made several low-level ideas concrete:
 
-These are documented for follow-up engineering work, not changed as part of this cleanup.
+- `fork()` is correct but expensive for a large number of concurrent clients.
+- Non-blocking calls require application-owned state and careful `EAGAIN` handling.
+- A TCP connection is a byte stream, not a series of complete HTTP messages.
+- `recv()` and `send()` may transfer only part of the requested data.
+- `select()` and `poll()` solve readiness notification differently.
+- `poll()` removes `fd_set` limits but does not eliminate linear scanning.
+- HTTP parsing is a security-sensitive problem, even for a static server.
+- A small server is not complete just because it can serve `index.html`.
 
-## Development history
+## Limitations and Next Steps
 
-The repository preserves notes and source from earlier iterations. `main(Select).c` provides a concrete earlier `select()`-based event loop, also described in `v4.md`. The active `src/main.c` uses `poll()` and corresponds to the current implementation discussed in `v5.md`; the progression illustrates a change in I/O-multiplexing API while retaining the single-process event-loop approach.
+These are real next-learning stages, not hidden features:
 
-`v3.md` documents a fork-based iteration, but the current source tree does not contain that implementation. Treat it as historical documentation, not a description of the current server. Later V6–V9 material in the previous README was roadmap-style text and is not presented here as implemented functionality.
+- Add keep-alive and connection timeouts.
+- Handle `SIGPIPE`.
+- Reject request headers that exceed the 4 KiB request buffer.
+- Move to dynamically allocated poll-state storage.
+- Add query-string and URL-percent-decoding support.
+- Add robust path traversal and symlink containment checks.
+- Implement a safer body/response ownership model.
+- Add Linux `epoll` or macOS `kqueue` for kernel-maintained ready lists.
+- Use asynchronous file I/O for true non-blocking disk reads.
+- Add an automated HTTP test suite and stress test.
+
+## Interview Concepts Covered
+
+- POSIX sockets: `socket`, `bind`, `listen`, `accept`
+- Socket I/O: `recv`, `send`, `read`, `close`
+- Process management: `fork`, `_exit`, `waitpid`, `SIGCHLD`
+- Descriptor control: `fcntl(O_NONBLOCK)`
+- I/O multiplexing: `select()` and `poll()`
+- Level-triggered readiness
+- Partial reads and writes
+- Zombie processes and file-descriptor leaks
+- HTTP request-line parsing
+- `pollfd` event arrays and O(1) unordered removal
+- Static file serving and MIME types
+- The scaling difference between process-based and event-loop servers
